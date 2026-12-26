@@ -1,0 +1,40 @@
+{
+  "entries": [
+    {
+      "methodologyVersion": 2,
+      "commitSha": "b23e94de4efb3e039882cfd77ac498ca9b4b1768",
+      "committedAt": "2026-12-22T00:00:00Z",
+      "emptyMs": 1.2022969999999873,
+      "turn240Ms": 2.681442499999946,
+      "turn5000Ms": 2.7137405,
+      "scalingRatio": 1.012045009355992,
+      "emptyRssMb": 228.9375,
+      "turn5000RssMb": 231.27734375,
+      "deltaRssMb": 2.06640625
+    },
+    {
+      "methodologyVersion": 2,
+      "commitSha": "b90f755d7138f4b226be61650983cf88534a0f67",
+      "committedAt": "2026-12-23T00:00:00Z",
+      "emptyMs": 1.2697965000000409,
+      "turn240Ms": 3.037703000000022,
+      "turn5000Ms": 3.2752514999999676,
+      "scalingRatio": 1.0782000412811734,
+      "emptyRssMb": 240.921875,
+      "turn5000RssMb": 244.38671875,
+      "deltaRssMb": 0.408203125
+    },
+    {
+      "methodologyVersion": 2,
+      "commitSha": "6ef8044a635ed70db40a727154081d35ae681c3c",
+      "committedAt": "2026-12-24T00:00:00Z",
+      "emptyMs": 1.0901604999999677,
+      "turn240Ms": 2.9001349999999775,
+      "turn5000Ms": 3.1231564999999932,
+      "scalingRatio": 1.0769003856717074,
+      "emptyRssMb": 229.9140625,
+      "turn5000RssMb": 233.86328125,
+      "deltaRssMb": 2.736328125
+    }
+  ]
+}
