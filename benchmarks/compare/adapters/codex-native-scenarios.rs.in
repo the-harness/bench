@@ -1,0 +1,541 @@
+fn seed_step(path: &Path, turns: usize) -> anyhow::Result<()> {
+    seed_session(path, 0).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let mut lines = fs::read_to_string(path)?;
+    let assistant =
+        "Inspecting workspace files and preparing tool execution for the current step. ".repeat(5);
+    let result = "{\"ok\":true,\"line\":42,\"content\":\"export function stepTransition(input: unknown) { return input; }\"}\n".repeat(20);
+    for index in 0..turns {
+        let call_id = format!("call_seed_{index}");
+        let items = [
+            serde_json::json!({"type":"message", "role":"user", "content":[{"type":"input_text", "text":format!("Turn {index}: verify agent step transition and context serialization.")}]}),
+            serde_json::json!({"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":format!("[{index}] {}", &assistant[..300])}]}),
+            serde_json::json!({"type":"function_call", "name":"exec_command", "call_id":call_id, "arguments":serde_json::to_string(&serde_json::json!({"cmd":format!("cat packages/pkg-{}/src/index.ts",index % 10)}))?}),
+            serde_json::json!({"type":"function_call_output", "call_id":call_id, "output":format!("[{index}] {}",&result[..1500])}),
+        ];
+        for item in items {
+            let item: ResponseItem = serde_json::from_value(item)?;
+            let line = RolloutLine {
+                timestamp: "2026-06-20T00:00:00.000Z".to_string(),
+                ordinal: None,
+                item: RolloutItem::ResponseItem(ResponseItemEnvelope {
+                    item,
+                    metadata: None,
+                }),
+            };
+            lines.push_str(&serde_json::to_string(&line)?);
+            lines.push('\n');
+        }
+    }
+    fs::write(path, lines)?;
+    Ok(())
+}
+
+async fn native_runtime(
+    home: &Path,
+    cwd: &Path,
+    base_url: String,
+) -> anyhow::Result<(Config, Arc<codex_login::AuthManager>, ThreadManager)> {
+    fs::create_dir_all(home)?;
+    fs::create_dir_all(cwd)?;
+    let config = build_bench_config(home, cwd, base_url).await?;
+    let auth = codex_core::test_support::auth_manager_from_auth_with_home(
+        CodexAuth::from_api_key("test-key"),
+        config.codex_home.to_path_buf(),
+    );
+    let startup = build_startup_models(
+        &config,
+        Arc::clone(&auth),
+        "bench-install".to_string(),
+        Arc::new(ModelCatalogSettings::default()),
+    );
+    let state =
+        codex_state::StateRuntime::init(config.sqlite.clone(), config.model_provider_id.clone())
+            .await?;
+    let store = ThreadStoreBuilder::from_config(&config, Some(state)).build();
+    let manager = ThreadManager::new(
+        &config,
+        startup,
+        CodexAppsToolsCache::default(),
+        SessionSource::Exec,
+        Arc::new(EnvironmentManager::default_for_tests()),
+        empty_extension_registry(),
+        Arc::new(CodexHomeUserInstructionsProvider::new(
+            config.codex_home.clone(),
+        )),
+        None,
+        passthrough_image_store(),
+        store,
+        None,
+        None,
+        None,
+    );
+    Ok((config, auth, manager))
+}
+
+async fn complete_native_turn(
+    thread: &codex_core::CodexThread,
+    text: String,
+) -> anyhow::Result<()> {
+    let submission = thread
+        .start_turn_if_idle(codex_core::TurnInputRequest::user_input(vec![
+            codex_protocol::user_input::UserInput::Text {
+                text,
+                text_elements: Vec::new(),
+            },
+        ]))
+        .await?;
+    anyhow::ensure!(
+        matches!(
+            submission,
+            codex_core::StartIfIdleSubmission::Started { .. }
+        ),
+        "native thread was not idle"
+    );
+    let debug = env::var_os("BENCH_DEBUG").is_some();
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            let event = thread.next_event().await?;
+            if debug {
+                eprintln!("native event: {}", event.msg);
+            }
+            match event.msg {
+                codex_protocol::protocol::EventMsg::TurnComplete(done) => {
+                    anyhow::ensure!(done.error.is_none(), "native turn failed: {:?}", done.error);
+                    return Ok(());
+                }
+                codex_protocol::protocol::EventMsg::Error(error) => {
+                    anyhow::bail!("native turn: {}", error.message)
+                }
+                codex_protocol::protocol::EventMsg::TurnAborted(aborted) => {
+                    anyhow::bail!("native turn aborted: {aborted:?}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("native turn timed out"))?
+}
+
+fn measured_payload(
+    id: &str,
+    scale: &str,
+    measures: &str,
+    durations: &mut [f64],
+    metrics: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let min = durations.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = durations.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut metric_values: std::collections::BTreeMap<String, Vec<f64>> =
+        std::collections::BTreeMap::new();
+    for sample in &metrics {
+        if let Some(fields) = sample.as_object() {
+            for (key, value) in fields {
+                if let Some(value) = value.as_f64() {
+                    metric_values.entry(key.clone()).or_default().push(value);
+                }
+            }
+        }
+    }
+    let medians: serde_json::Map<String, serde_json::Value> = metric_values
+        .into_iter()
+        .map(|(key, mut values)| (key, serde_json::json!(median(&mut values))))
+        .collect();
+    let mut payload = serde_json::json!({
+        "id": id,
+        "scale": scale,
+        "measures": measures,
+        "samples": durations.len(),
+        "medianMs": median(durations),
+        "minMs": min,
+        "maxMs": max,
+        "peakRssMb": peak_rss_mb(),
+    });
+    if !metrics.is_empty() {
+        payload["metrics"] = serde_json::json!(medians);
+        payload["metricSamples"] = serde_json::json!(metrics);
+    }
+    payload
+}
+
+async fn run_native_turns(
+    id: &str,
+    scale: &str,
+    measures: &str,
+    base: &str,
+    samples: usize,
+    sessions: usize,
+    seed_turns: usize,
+) -> anyhow::Result<serde_json::Value> {
+    anyhow::ensure!(samples > 0, "samples must be positive");
+    let multi = id.starts_with("concurrent-");
+    let arrival_interval = if multi && sessions == 256 {
+        std::time::Duration::from_millis(
+            env::var("BENCH_MULTI_SESSION_STRESS_ARRIVAL_MS")?.parse()?,
+        )
+    } else {
+        std::time::Duration::ZERO
+    };
+    let server = env::var("BENCH_MOCK_URL")?;
+    let control = server.trim_end_matches("/v1");
+    let client = reqwest::Client::new();
+    let mut durations = Vec::new();
+    let mut metrics = Vec::new();
+    let mut sample_failures: Vec<serde_json::Value> = Vec::new();
+    for sample in 0..=samples {
+        let dir = tempfile::tempdir_in(
+            Path::new(base)
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("missing parent"))?,
+        )?;
+        let workspace = dir.path().join("workspace");
+        let (config, auth, manager) =
+            native_runtime(&dir.path().join("home"), &workspace, server.clone()).await?;
+        fs::write(workspace.join("seed.txt"), __SEED_FILE_CONTENT__)?;
+        let tool_sequence = if multi {
+            serde_json::json!([
+                {"name":"exec_command","arguments":"{\"cmd\":\"cat seed.txt\"}","expectedOutputIncludes":"value_23 = 46","classifyNativeBashEmptyOutput":true},
+                {"name":"exec_command","arguments":serde_json::to_string(&serde_json::json!({"cmd":"printf 'turn 1 for {{sessionId}}\\n' > out-{{sessionId}}.txt"}))?},
+                {"name":"exec_command","arguments":"{\"cmd\":\"cat out-{{sessionId}}.txt\"}","expectedOutputIncludes":"turn 1 for {{sessionId}}","classifyNativeBashEmptyOutput":true}
+            ])
+        } else {
+            serde_json::json!([{ "name":"exec_command", "arguments":"{\"cmd\":\"cat seed.txt\"}", "expectedOutputIncludes":"value_23 = 46" }])
+        };
+        let expected_history = if multi {
+            OPEN_USER_TEXTS[seed_turns - 1].to_string()
+        } else {
+            format!(
+                "Turn {}: verify agent step transition and context serialization.",
+                seed_turns - 1
+            )
+        };
+        client
+            .post(format!("{control}/_reset"))
+            .json(&serde_json::json!({
+                "model": "gpt-5.5",
+                "toolSequence": tool_sequence,
+                "streamChunks": if multi { 100 } else { 1 },
+                "expectedHistoryText": expected_history,
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut prepared = Vec::new();
+        for index in 0..sessions {
+            let session_id = format!("bench-multi-{index:04}");
+            let copy = dir.path().join(format!("{session_id}.jsonl"));
+            fs::copy(rollout_file(base, seed_turns), &copy)?;
+            // Each persisted copy owns an independent native thread identity.
+            let mut lines: Vec<String> = fs::read_to_string(&copy)?
+                .lines()
+                .map(str::to_string)
+                .collect();
+            let mut meta: serde_json::Value = serde_json::from_str(&lines[0])?;
+            let thread_id = codex_protocol::ThreadId::new().to_string();
+            meta["payload"]["id"] = serde_json::json!(thread_id);
+            meta["payload"]["session_id"] = serde_json::json!(thread_id);
+            lines[0] = serde_json::to_string(&meta)?;
+            fs::write(&copy, lines.join("\n") + "\n")?;
+            let native = manager
+                .resume_legacy_thread_from_rollout(
+                    config.clone(),
+                    copy,
+                    Arc::clone(&auth),
+                    None,
+                    ClientMcpExtensions::default(),
+                )
+                .await?;
+            prepared.push((session_id, native));
+        }
+        let start = Instant::now();
+        let mut pending = tokio::task::JoinSet::new();
+        for (index, (session_id, native)) in prepared.iter().enumerate() {
+            if index > 0 && !arrival_interval.is_zero() {
+                tokio::time::sleep(arrival_interval).await;
+            }
+            let thread = Arc::clone(&native.thread);
+            let session_id = session_id.clone();
+            pending.spawn(async move {
+                for turn in 0..if multi {3} else {1} {
+                    let task = match turn {
+                        0 => "Read seed.txt and summarize its exported values.".to_string(),
+                        1 => format!("Write exactly turn 1 for {session_id} followed by a newline to out-{session_id}.txt."),
+                        _ => format!("Run cat out-{session_id}.txt to verify the saved content."),
+                    };
+                    complete_native_turn(&thread,format!("[session:{session_id}] {task}")).await?;
+                }
+                Ok::<(),anyhow::Error>(())
+            });
+        }
+        while let Some(result) = pending.join_next().await {
+            result??;
+        }
+        let duration = start.elapsed().as_secs_f64() * 1000.0;
+        let stats: serde_json::Value = client
+            .get(format!("{control}/_stats"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let turns = if multi { 3 } else { 1 };
+        anyhow::ensure!(
+            stats["totalRequests"].as_u64() == Some((sessions * turns * 2) as u64),
+            "wrong request count: {stats}"
+        );
+        let states = stats["sessions"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing session stats"))?;
+        anyhow::ensure!(states.len() == sessions, "sessions collapsed: {stats}");
+        let mut classified_session_ids: Vec<String> = Vec::new();
+        for state in states {
+            let validation_failures = state["toolValidationFailures"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("missing toolValidationFailures: {state}"))?;
+            let native_failures = state["nativeFailures"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let classified = multi
+                && turns == 3
+                && state["toolPolls"].as_u64() == Some(0)
+                && !validation_failures.is_empty()
+                && validation_failures.len() == native_failures.len()
+                && state["completedToolCalls"].as_u64()
+                    == Some((turns - native_failures.len()) as u64)
+                && native_failures
+                    .iter()
+                    .zip(validation_failures.iter())
+                    .all(|(nf, vf)| {
+                        nf["reason"].as_str() == Some("native-bash-empty-output")
+                            && nf["sessionId"].as_str() == state["id"].as_str()
+                            && nf["validationFailure"] == *vf
+                    });
+            if classified {
+                classified_session_ids.push(
+                    state["id"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("missing session id: {state}"))?
+                        .to_string(),
+                );
+                continue;
+            }
+            anyhow::ensure!(
+                state["completedToolCalls"].as_u64() == Some(turns as u64)
+                    && validation_failures.is_empty()
+                    && native_failures.is_empty(),
+                "native tool validation failed: {state}"
+            );
+        }
+        let mut transitions: Vec<f64> = stats["transitionsMs"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing transitions"))?
+            .iter()
+            .filter_map(serde_json::Value::as_f64)
+            .collect();
+        anyhow::ensure!(
+            transitions.len() == sessions * turns,
+            "missing transition samples"
+        );
+        transitions.sort_by(f64::total_cmp);
+        let measured = if multi { duration } else { transitions[0] };
+        if !classified_session_ids.is_empty() {
+            classified_session_ids.sort();
+            sample_failures.push(serde_json::json!({
+                "sample": if sample == 0 { serde_json::json!("warmup") } else { serde_json::json!(sample) },
+                "reason": "native-bash-empty-output",
+                "sessionIds": classified_session_ids,
+            }));
+        } else if sample > 0 {
+            durations.push(measured);
+            metrics.push(serde_json::json!({
+                "durationMs": duration,
+                "turnsPerSec": (sessions * turns) as f64 / (duration / 1000.0),
+                "stepP50Ms": transitions[(transitions.len() - 1) / 2],
+                "stepP95Ms": transitions[((transitions.len() as f64 * 0.95).ceil() as usize - 1).min(transitions.len() - 1)],
+                "stepMaxMs": transitions.last(),
+            }));
+        }
+        for (session_id, native) in prepared {
+            if multi {
+                anyhow::ensure!(
+                    fs::read_to_string(workspace.join(format!("out-{session_id}.txt")))?
+                        == format!("turn 1 for {session_id}\n"),
+                    "wrong saved file for {session_id}"
+                );
+            }
+            native.thread.shutdown_and_wait().await?;
+            manager.remove_thread(&native.thread_id).await;
+        }
+    }
+    if !sample_failures.is_empty() {
+        return Ok(serde_json::json!({
+            "scale": scale,
+            "id": id,
+            "measures": measures,
+            "samples": samples,
+            "successfulSamplesMs": durations,
+            "sampleFailures": sample_failures,
+        }));
+    }
+    Ok(measured_payload(
+        id,
+        scale,
+        measures,
+        &mut durations,
+        metrics,
+    ))
+}
+
+async fn run_native_history(
+    id: &str,
+    scale: &str,
+    measures: &str,
+    base: &str,
+    samples: usize,
+) -> anyhow::Result<serde_json::Value> {
+    use codex_thread_store::{ItemSortKey, ListItemsParams, ListItemsPosition, ReadThreadParams, SortDirection};
+    anyhow::ensure!(samples > 0, "samples must be positive");
+    let dir = tempfile::tempdir_in(
+        Path::new(base)
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("missing parent"))?,
+    )?;
+    let (config, _auth, manager) = native_runtime(
+        &dir.path().join("home"),
+        &dir.path().join("workspace"),
+        "http://127.0.0.1:1/v1".to_string(),
+    )
+    .await?;
+    let mut options = codex_core::StartThreadOptions::new(config.clone());
+    options.history_mode = Some(codex_protocol::protocol::ThreadHistoryMode::Paginated);
+    let native = manager.start_thread(options).await?;
+    for turn in 0..TURNS_5000 {
+        let events = [
+            serde_json::json!({"type":"task_started","turn_id":format!("turn-{turn}"),"model_context_window":null}),
+            serde_json::json!({"type":"item_completed","thread_id":native.thread_id,"turn_id":format!("turn-{turn}"),"item":{"type":"UserMessage","id":format!("user-{turn}"),"content":[{"type":"text","text":OPEN_USER_TEXTS[turn]}]}}),
+            serde_json::json!({"type":"item_completed","thread_id":native.thread_id,"turn_id":format!("turn-{turn}"),"item":{"type":"AgentMessage","id":format!("assistant-{turn}"),"content":[{"type":"Text","text":OPEN_ASST_TEXTS[turn]}]}}),
+            serde_json::json!({"type":"task_complete","turn_id":format!("turn-{turn}"),"last_agent_message":OPEN_ASST_TEXTS[turn]}),
+        ];
+        let items: Vec<RolloutItem> = events
+            .into_iter()
+            .map(|event| serde_json::from_value(event).map(RolloutItem::EventMsg))
+            .collect::<Result<_, _>>()?;
+        native.thread.append_rollout_items(&items).await?;
+    }
+    native.thread.shutdown_and_wait().await?;
+    manager.remove_thread(&native.thread_id).await;
+    let thread_id = native.thread_id;
+    drop(native);
+    drop(manager);
+    let turns_back: usize = match id {
+        "history-latest" => 0,
+        "history-back-120" => 120,
+        "history-back-1000" => 1000,
+        "history-back-2500" => 2500,
+        "history-back-4500" => 4500,
+        _ => anyhow::bail!("unknown history case: {id}"),
+    };
+    let target_user_index = (TURNS_5000 - 1 - turns_back) * 2;
+    let validate = |pages: &Vec<Vec<serde_json::Value>>, expected_count: usize| -> anyhow::Result<()> {
+        let mut index = TURNS_5000 * 2;
+        for items in pages {
+            for item in items {
+                anyhow::ensure!(index > 0, "extra native history item");
+                index -= 1;
+                let (kind, expected, text) = if index % 2 == 0 {
+                    ("userMessage", OPEN_USER_TEXTS[index / 2], item["content"][0]["text"].as_str())
+                } else {
+                    ("agentMessage", OPEN_ASST_TEXTS[index / 2], item["text"].as_str())
+                };
+                anyhow::ensure!(item["type"] == kind && text == Some(expected), "wrong native page content {index}: {item}");
+            }
+        }
+        anyhow::ensure!(TURNS_5000 * 2 - index == expected_count, "incomplete native history");
+        Ok(())
+    };
+    // Matches thread/items/list's default size; descending is the UI's upward-navigation direction.
+    let page_size = 25;
+    let mut durations = Vec::new();
+    let mut metrics = Vec::new();
+    let mut sample_failures: Vec<serde_json::Value> = Vec::new();
+    for sample in 0..=samples {
+        let mut cursor = None;
+        let mut seen = std::collections::HashSet::new();
+        let mut pages = Vec::new();
+        let mut messages = 0;
+        let mut initial_messages = 0;
+        let mut open_ms = 0.0;
+        let mut duration = 0.0;
+        let start = Instant::now();
+        let state = codex_state::StateRuntime::init(
+            config.sqlite.clone(), config.model_provider_id.clone(),
+        ).await?;
+        let store = ThreadStoreBuilder::from_config(&config, Some(state)).build();
+        let reopened = store.read_thread(ReadThreadParams {
+            thread_id,
+            include_archived: true,
+            include_history: false,
+        }).await?;
+        anyhow::ensure!(reopened.thread_id == thread_id, "wrong reopened native thread");
+        while messages < TURNS_5000 * 2 - target_user_index {
+            let page = store.list_items(ListItemsParams {
+                item_ids: None,
+                thread_id,
+                turn_id: None,
+                include_archived: true,
+                position: cursor.map(ListItemsPosition::Cursor),
+                page_size,
+                sort_direction: SortDirection::Desc,
+                sort_key: ItemSortKey::CreatedAtOrdinal,
+                after_updated_at_ordinal: None,
+                before_updated_at_ordinal: None,
+            }).await?;
+            let items: Vec<serde_json::Value> = page.items.into_iter()
+                .map(|item| serde_json::from_slice(&item.item_json))
+                .collect::<Result<_, _>>()?;
+            duration = start.elapsed().as_secs_f64() * 1000.0;
+            messages += items.len();
+            cursor = page.next_cursor;
+            pages.push(items);
+            anyhow::ensure!(pages.last().unwrap().len() == page_size, "incomplete native page");
+            if let Some(ref next) = cursor {
+                anyhow::ensure!(seen.insert(next.clone()), "repeated native cursor");
+            } else {
+                anyhow::ensure!(messages == TURNS_5000 * 2, "premature native cursor exhaustion");
+            }
+            if pages.len() == 1 {
+                open_ms = duration;
+                initial_messages = messages;
+            }
+        }
+        let navigation_ms = duration - open_ms;
+        validate(&pages, messages)?;
+        anyhow::ensure!(TURNS_5000 * 2 - messages <= target_user_index, "target missing");
+        if sample > 0 {
+            durations.push(duration);
+            metrics.push(serde_json::json!({"durationMs": duration, "requests": pages.len(), "messages": messages, "turnsBack": turns_back, "openMs": open_ms, "navigationMs": navigation_ms, "initialMessages": initial_messages}));
+        }
+    }
+    // Validate every seeded user and assistant body, including history older than the deepest target.
+    let state = codex_state::StateRuntime::init(
+        config.sqlite.clone(), config.model_provider_id.clone(),
+    ).await?;
+    let store = ThreadStoreBuilder::from_config(&config, Some(state)).build();
+    let mut all = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = store.list_items(ListItemsParams {
+            item_ids: None, thread_id, turn_id: None, include_archived: true,
+            position: cursor.map(ListItemsPosition::Cursor), page_size: 100,
+            sort_direction: SortDirection::Desc, sort_key: ItemSortKey::CreatedAtOrdinal,
+            after_updated_at_ordinal: None, before_updated_at_ordinal: None,
+        }).await?;
+        all.push(page.items.into_iter().map(|item| serde_json::from_slice(&item.item_json)).collect::<Result<Vec<serde_json::Value>, _>>()?);
+        cursor = page.next_cursor;
+        if cursor.is_none() { break; }
+        anyhow::ensure!(all.len() <= TURNS_5000 * 2, "fixture cursor does not terminate");
+    }
+    validate(&all, TURNS_5000 * 2)?;
+    Ok(measured_payload(id, scale, measures, &mut durations, metrics))
+}
